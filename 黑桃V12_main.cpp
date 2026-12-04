@@ -1,10 +1,12 @@
 #include <Arduino.h>
 #include <LovyanGFX.hpp>
 #include <math.h>
+#include <driver/i2s.h>
+#include <Wire.h>
 
-constexpr int SCLK_PIN=7, MOSI_PIN=6, DC_PIN=5, CS_PIN=4, RST_PIN=8; // 按最初明确提供的接线
-constexpr int ROTATION=0; // 屏幕安装方向：0、1、2、3
-constexpr int BL_PIN=-1; // 背光已接电源；如接 GPIO 则填写实际编号
+constexpr int SCLK_PIN=7, MOSI_PIN=6, DC_PIN=5, CS_PIN=4, RST_PIN=8; // 鎸夋渶鍒濇槑纭彁渚涚殑鎺ョ嚎
+constexpr int ROTATION=0; // 灞忓箷瀹夎鏂瑰悜锛?銆?銆?銆?
+constexpr int BL_PIN=-1; // 鑳屽厜宸叉帴鐢垫簮锛涘鎺?GPIO 鍒欏～鍐欏疄闄呯紪鍙?
 constexpr bool INVERT=true;
 constexpr int SIZE=240;
 constexpr uint16_t WHITE=0xffff, BLACK=0x0000;
@@ -35,7 +37,7 @@ static lgfx::LGFX_Sprite frame(&lcd);
 enum Face : uint8_t { IDLE, BLINK, HAPPY, SMILE, SURPRISE, THINK, CONFUSED, ANGRY, SAD, SHY, EXCITED, LOVE, SPARKLE, MUSIC, PROCESS, WORK, LOAD, DONE, WARNING, TIRED, SLEEP, FACE_COUNT };
 static Face face=IDLE;
 static uint32_t entered=0, lastFrame=0, nextBlink=0, blinkStart=0;
-static bool blinking=false, demo=true;
+static bool blinking=false, demo=false;
 static uint8_t demoIndex=0;
 static constexpr uint16_t PURPLE=0xB39C, PINK=0xFC95;
 static const Face demoFaces[]={HAPPY,SMILE,SURPRISE,THINK,CONFUSED,ANGRY,SAD,SHY,EXCITED,LOVE,SPARKLE,MUSIC,PROCESS,WORK,LOAD,DONE,WARNING,TIRED,SLEEP};
@@ -84,17 +86,106 @@ static void render(uint32_t now){
   // Blocking sprite transfer; no DMA buffer reuse or partial scanline writes.
   frame.pushSprite(0,0);
 }
+
+// V2.1.1 AUDIO_FIX: independent I2S buses, no change to LCD wiring.
+// Audio supply must be verified against the actual module before power-on.
+constexpr int MIC_WS=11, MIC_SCK=12, MIC_SD=13;
+constexpr int SPK_LRCLK=16, SPK_BCLK=15, SPK_DIN=17;
+constexpr int TEMP_SDA=18, TEMP_SCL=21; // reserved; connect only after confirming module
+constexpr int RATE=16000;
+static bool micOK=false, speakerOK=false;
+static uint32_t audioStart=0, lastMic=0, lastTemp=0, lastLoud=0;
+static bool toneActive=false, heard=false;
+static unsigned toneSamples=0;
+static float micLevel=0;
+// All supplied fixed phrases in one place; reserved for the future TTS layer.
+namespace Voice {
+const char* const wake[]={"鎴戝湪","鏉ヤ簡","灏忛粦寰呭懡","鎴戣笍椹潵浜?,"灏忛粦褰掍綅","鍒?};
+const char* const success[]={"OK浜?,"濂界殑","灏忛粦鍑洪┈锛屼竴涓《淇?,"鎼炲畾","娌￠棶棰?,"Bingo"};
+const char* const lightOn[]={"闂厜寮?,"鐏厜灏变綅"};
+const char* const lightOff[]={"澶╅粦璇烽棴鐪?};
+const char* const pcOn[]={"鏀跺埌","鏄庣櫧","灏忕數鑴戯紝蹇啋閱?,"鐢佃剳锛屽揩璧峰簥","OK鍟?,"ok boss","寮€"};
+const char* const fart[]={"璋佹斁灞佷簡锛屽ソ鑷?,"璇蜂笉瑕佹斁灞佹薄鏌撶┖姘?,"鐖辨姢绌烘皵浜轰汉鏈夎矗","鎴戝揩瑕佽鐔忔檿浜?,"鍏ㄤ綋灞忎綇鍛煎惛"};
+const char* const fish[]={"蹇杺蹇杺锛屼笉鐒跺皬楸间細楗跨殑","灏忛奔灏忛奔蹇揩鍚?};
+const char* const morning[]={"鏃╀笂濂?,"灏忛粦鍚戞偍鎶ラ亾","鏃╁畨"};
+const char* const intro="浣犲ソ鍛€锛屾垜鍙粦妗冿紝涔熷彲浠ュ彨鎴戝皬榛戯紝鎴戞槸杩欎釜瀹剁殑鍏ㄥ眿鏅鸿兘绠″锛屾湁闂闅忔椂鍙垜鍝熴€?;
+const char* const family="瀹堕噷浠撻紶鍚嶅瓧鍙皬绫筹紝鍒悕灏忕寷锛屾槸閲嶈瀹跺涵鎴愬憳銆?;
+}
+static bool audioInit(i2s_port_t port,bool rx){
+  i2s_config_t c={};
+  c.mode=(i2s_mode_t)(I2S_MODE_MASTER|(rx?I2S_MODE_RX:I2S_MODE_TX));
+  c.sample_rate=RATE; c.bits_per_sample=I2S_BITS_PER_SAMPLE_32BIT;
+  c.channel_format=I2S_CHANNEL_FMT_RIGHT_LEFT;
+  c.communication_format=I2S_COMM_FORMAT_STAND_I2S;
+  c.intr_alloc_flags=0; c.dma_buf_count=4; c.dma_buf_len=128;
+  c.use_apll=false; c.tx_desc_auto_clear=!rx;
+  i2s_pin_config_t pins={}; pins.mck_io_num=I2S_PIN_NO_CHANGE;
+  pins.bck_io_num=rx?MIC_SCK:SPK_BCLK;
+  pins.ws_io_num=rx?MIC_WS:SPK_LRCLK;
+  pins.data_out_num=rx?I2S_PIN_NO_CHANGE:SPK_DIN;
+  pins.data_in_num=rx?MIC_SD:I2S_PIN_NO_CHANGE;
+  if(i2s_driver_install(port,&c,0,nullptr)!=ESP_OK)return false;
+  if(i2s_set_pin(port,&pins)!=ESP_OK){i2s_driver_uninstall(port);return false;}
+  if(!rx)i2s_zero_dma_buffer(port);
+  return true;
+}
+static void startTone(){if(speakerOK){toneSamples=0;toneActive=true;}}
+static void audioTick(uint32_t now){
+  if(toneActive){
+    int32_t out[256];
+    unsigned count=min(128u,4800u-toneSamples);
+    for(unsigned i=0;i<count;i++){
+      unsigned t=toneSamples+i;
+      float hz=t<2400?523.25f:659.25f;
+      float env=min(1.0f,min(float(t)/160,float(4800-t)/160));
+      int32_t v=int32_t(sinf(2*PI*hz*t/RATE)*env*40000000.0f);
+      out[2*i]=out[2*i+1]=v;
+    }
+    size_t n=0; i2s_write(I2S_NUM_1,out,count*8,&n,0);toneSamples+=n/8;
+    if(toneSamples>=4800)toneActive=false;
+  }
+  if(micOK){
+    int32_t in[256];size_t n=0;
+    if(i2s_read(I2S_NUM_0,in,sizeof(in),&n,0)==ESP_OK && n>=8){
+      double sum[2]={0,0};unsigned pairs=n/8;
+      for(unsigned i=0;i<pairs;i++)for(int ch=0;ch<2;ch++){double v=double(in[2*i+ch])/2147483648.0;sum[ch]+=v*v;}
+      float rms=sqrt(max(sum[0],sum[1])/pairs);micLevel=0.8f*micLevel+0.2f*rms;
+      if(!toneActive && now-audioStart>1500 && micLevel>0.012f){lastLoud=now;if(face==IDLE){setFace(THINK);heard=true;}}
+    }
+  }
+  if(heard && now-lastLoud>700){heard=false;if(face==THINK)setFace(IDLE);}
+  if(now-lastMic>=1000){lastMic=now;Serial.printf("MIC RMS: %.5f\n",micLevel);}
+}
+static uint8_t crc8(const uint8_t* p){uint8_t c=0xff;for(int i=0;i<2;i++){c^=p[i];for(int j=0;j<8;j++)c=(c&0x80)?(c<<1)^0x31:c<<1;}return c;}
+static void tempTick(uint32_t now){
+  if(now-lastTemp<10000)return;lastTemp=now;
+  for(uint8_t addr: {uint8_t(0x44),uint8_t(0x45)}){
+    Wire.beginTransmission(addr);Wire.write(0x24);Wire.write(0x00);
+    if(Wire.endTransmission()!=0)continue;
+    delay(16);if(Wire.requestFrom(addr,uint8_t(6))!=6)continue;
+    uint8_t b[6];for(int i=0;i<6;i++)b[i]=Wire.read();
+    if(crc8(b)!=b[2]||crc8(b+3)!=b[5])continue;
+    float t=-45+175*((b[0]*256+b[1])/65535.0f), h=100*((b[3]*256+b[4])/65535.0f);
+    Serial.printf("SHT30: %.2f C, %.2f %%RH\n",t,h);return;
+  }
+}
 void setup(){
-  Serial.begin(115200);lcd.init();lcd.setRotation(ROTATION);lcd.fillScreen(BLACK);
+  // Hold amplifier inputs low before I2S is initialized.
+  for(int pin : {SPK_DIN, SPK_BCLK, SPK_LRCLK}) { pinMode(pin, OUTPUT); digitalWrite(pin, LOW); }
+  Serial.begin(115200);Serial.println("HEITAO V2.1.1 AUDIO_FIX");lcd.init();lcd.setRotation(ROTATION);lcd.fillScreen(BLACK);
   frame.setColorDepth(16);
   if(!frame.createSprite(SIZE,SIZE)){Serial.println("Framebuffer allocation failed");return;}
   setFace(IDLE);render(millis());
+  speakerOK=audioInit(I2S_NUM_1,false); micOK=audioInit(I2S_NUM_0,true);
+  Wire.begin(TEMP_SDA,TEMP_SCL,100000);
+  Serial.printf("MIC=%d SPEAKER=%d\n",micOK,speakerOK); audioStart=millis(); startTone();
 }
 void loop(){
   if(!frame.getBuffer()){delay(100);return;}
   uint32_t now=millis();
+  audioTick(now); tempTick(now);
   // Send 0..20 over serial to select a state; 'd' resumes demonstration.
-  if(Serial.available()){String s=Serial.readStringUntil('\n');s.trim();if(s=="d"){demo=true;setFace(IDLE);}else if(s.length()&&isDigit(s[0])){int f=s.toInt();if(f>=0&&f<FACE_COUNT){demo=false;setFace((Face)f);}}}
+  if(Serial.available()){String s=Serial.readStringUntil('\n');s.trim();if(s=="beep"){startTone();}else if(s=="d"){demo=true;setFace(IDLE);}else if(s.length()&&isDigit(s[0])){int f=s.toInt();if(f>=0&&f<FACE_COUNT){demo=false;setFace((Face)f);}}}
   if(demo&&now-entered>=(face==IDLE?7000u:2600u)){if(face==IDLE)setFace(demoFaces[demoIndex++%(sizeof(demoFaces)/sizeof(demoFaces[0]))]);else setFace(IDLE);}
   if(!blinking&&(int32_t)(now-nextBlink)>=0){blinking=true;blinkStart=now;}
   if(now-lastFrame>=110){lastFrame=now;render(now);}
