@@ -1,67 +1,3 @@
-#include <Arduino.h>
-#include <LovyanGFX.hpp>
-#include <math.h>
-#include <driver/i2s.h>
-#include <Wire.h>
-
-constexpr int SCLK_PIN=7, MOSI_PIN=6, DC_PIN=5, CS_PIN=4, RST_PIN=8; // 鎸夋渶鍒濇槑纭彁渚涚殑鎺ョ嚎
-constexpr int ROTATION=0; // 灞忓箷瀹夎鏂瑰悜锛?銆?銆?銆?
-constexpr int BL_PIN=-1; // 鑳屽厜宸叉帴鐢垫簮锛涘鎺?GPIO 鍒欏～鍐欏疄闄呯紪鍙?
-constexpr bool INVERT=true;
-constexpr int SIZE=240;
-constexpr uint16_t WHITE=0xffff, BLACK=0x0000;
-class Screen : public lgfx::LGFX_Device {
-  lgfx::Panel_GC9A01 panel;
-  lgfx::Bus_SPI bus;
-public:
-  Screen() {
-    auto b=bus.config();
-    b.spi_host=SPI2_HOST; b.spi_mode=0;
-    b.freq_write=10000000; b.freq_read=8000000;
-    b.spi_3wire=true; b.use_lock=true; b.dma_channel=SPI_DMA_CH_AUTO;
-    b.pin_sclk=SCLK_PIN; b.pin_mosi=MOSI_PIN; b.pin_miso=-1; b.pin_dc=DC_PIN;
-    bus.config(b); panel.setBus(&bus);
-    auto p=panel.config();
-    p.pin_cs=CS_PIN; p.pin_rst=RST_PIN; p.pin_busy=-1;
-    p.memory_width=SIZE; p.memory_height=SIZE; p.panel_width=SIZE; p.panel_height=SIZE;
-    p.offset_x=0; p.offset_y=0; p.offset_rotation=0;
-    p.readable=false; p.invert=INVERT; p.rgb_order=false; p.dlen_16bit=false; p.bus_shared=false;
-    panel.config(p); setPanel(&panel);
-  }
-};
-Screen lcd;
-
-// V1.2: approved reference-inspired face, no visible border.
-// All rendering is performed off-screen, then transferred synchronously.
-static lgfx::LGFX_Sprite frame(&lcd);
-enum Face : uint8_t { IDLE, BLINK, HAPPY, SMILE, SURPRISE, THINK, CONFUSED, ANGRY, SAD, SHY, EXCITED, LOVE, SPARKLE, MUSIC, PROCESS, WORK, LOAD, DONE, WARNING, TIRED, SLEEP, FACE_COUNT };
-static Face face=IDLE;
-static uint32_t entered=0, lastFrame=0, nextBlink=0, blinkStart=0;
-static bool blinking=false, demo=false;
-static uint8_t demoIndex=0;
-static constexpr uint16_t PURPLE=0xB39C, PINK=0xFC95;
-static const Face demoFaces[]={HAPPY,SMILE,SURPRISE,THINK,CONFUSED,ANGRY,SAD,SHY,EXCITED,LOVE,SPARKLE,MUSIC,PROCESS,WORK,LOAD,DONE,WARNING,TIRED,SLEEP};
-static void line(int x,int y,int x2,int y2,int thick=5,uint16_t c=WHITE){
-  int n=max(abs(x2-x),abs(y2-y));
-  for(int i=0;i<=n;i++) frame.fillCircle(x+(x2-x)*i/max(1,n),y+(y2-y)*i/max(1,n),thick/2,c);
-}
-static void curve(int x,int y,int w,int h,bool up){
-  for(int i=-w;i<=w;i++) {float k=float(i)/w;frame.fillCircle(x+i,y+int((up?-1:1)*h*(1-k*k)),5,WHITE);}
-}
-static void pill(int x,int y,int w,int h){ h=max(4,h); w=max(4,w); frame.fillRoundRect(x-w/2,y-h/2,w,h,min(w,h)/2,WHITE); }
-static void heart(int x,int y){frame.fillCircle(x-10,y-7,13,WHITE);frame.fillCircle(x+10,y-7,13,WHITE);frame.fillTriangle(x-22,y-5,x+22,y-5,x,y+24,WHITE);}
-static void star(int x,int y){frame.fillTriangle(x,y-27,x-8,y,x+8,y,WHITE);frame.fillTriangle(x,y+27,x-8,y,x+8,y,WHITE);frame.fillTriangle(x-23,y,x,y-8,x,y+8,WHITE);frame.fillTriangle(x+23,y,x,y-8,x,y+8,WHITE);}
-// Public state interface for future voice/home automation modules.
-void setFace(Face f){if(f>=FACE_COUNT)return;face=f;entered=millis();blinking=false;nextBlink=entered+2500;}
-static void render(uint32_t now){
-  const bool purple=face>=PROCESS&&face<=WARNING;
-  const uint16_t bg=purple?PURPLE:BLACK;
-  frame.fillScreen(bg);
-  float age=(now-entered)*0.001f;
-  float open=1.0f;
-  if(blinking){uint32_t t=now-blinkStart;if(t>=240){blinking=false;nextBlink=now+uint32_t(random(2400,5000));}else open=1.0f-0.93f*sinf(PI*t/240.0f);}
-  if(face==BLINK)open=0.08f;
-  int shift=(face==THINK)?int(8*sinf(age*2)):0;
   int y=103+int(2*sinf(age*2));
   int h=int(64*open),w=35;
   if(face==SURPRISE){h=int(72*open);w=38;}
@@ -87,7 +23,7 @@ static void render(uint32_t now){
   frame.pushSprite(0,0);
 }
 
-// V2.1.1 AUDIO_FIX: independent I2S buses, no change to LCD wiring.
+// V2.1.2 AUDIO_FIX_ASCII: independent I2S buses, no change to LCD wiring.
 // Audio supply must be verified against the actual module before power-on.
 constexpr int MIC_WS=11, MIC_SCK=12, MIC_SD=13;
 constexpr int SPK_LRCLK=16, SPK_BCLK=15, SPK_DIN=17;
@@ -100,16 +36,16 @@ static unsigned toneSamples=0;
 static float micLevel=0;
 // All supplied fixed phrases in one place; reserved for the future TTS layer.
 namespace Voice {
-const char* const wake[]={"鎴戝湪","鏉ヤ簡","灏忛粦寰呭懡","鎴戣笍椹潵浜?,"灏忛粦褰掍綅","鍒?};
-const char* const success[]={"OK浜?,"濂界殑","灏忛粦鍑洪┈锛屼竴涓《淇?,"鎼炲畾","娌￠棶棰?,"Bingo"};
-const char* const lightOn[]={"闂厜寮?,"鐏厜灏变綅"};
-const char* const lightOff[]={"澶╅粦璇烽棴鐪?};
-const char* const pcOn[]={"鏀跺埌","鏄庣櫧","灏忕數鑴戯紝蹇啋閱?,"鐢佃剳锛屽揩璧峰簥","OK鍟?,"ok boss","寮€"};
-const char* const fart[]={"璋佹斁灞佷簡锛屽ソ鑷?,"璇蜂笉瑕佹斁灞佹薄鏌撶┖姘?,"鐖辨姢绌烘皵浜轰汉鏈夎矗","鎴戝揩瑕佽鐔忔檿浜?,"鍏ㄤ綋灞忎綇鍛煎惛"};
-const char* const fish[]={"蹇杺蹇杺锛屼笉鐒跺皬楸间細楗跨殑","灏忛奔灏忛奔蹇揩鍚?};
-const char* const morning[]={"鏃╀笂濂?,"灏忛粦鍚戞偍鎶ラ亾","鏃╁畨"};
-const char* const intro="浣犲ソ鍛€锛屾垜鍙粦妗冿紝涔熷彲浠ュ彨鎴戝皬榛戯紝鎴戞槸杩欎釜瀹剁殑鍏ㄥ眿鏅鸿兘绠″锛屾湁闂闅忔椂鍙垜鍝熴€?;
-const char* const family="瀹堕噷浠撻紶鍚嶅瓧鍙皬绫筹紝鍒悕灏忕寷锛屾槸閲嶈瀹跺涵鎴愬憳銆?;
+const char* const wake[]={"\u6211\u5728","\u6765\u4e86","\u5c0f\u9ed1\u5f85\u547d","\u6211\u8e0f\u9a6c\u6765\u4e86","\u5c0f\u9ed1\u5f52\u4f4d","\u5230"};
+const char* const success[]={"OK\u4e86","\u597d\u7684","\u5c0f\u9ed1\u51fa\u9a6c\uff0c\u4e00\u4e2a\u9876\u4fe9","\u641e\u5b9a","\u6ca1\u95ee\u9898","Bingo"};
+const char* const lightOn[]={"\u95ea\u5149\u5f39","\u706f\u5149\u5c31\u4f4d"};
+const char* const lightOff[]={"\u5929\u9ed1\u8bf7\u95ed\u773c"};
+const char* const pcOn[]={"\u6536\u5230","\u660e\u767d","\u5c0f\u7535\u8111\uff0c\u5feb\u9192\u9192","\u7535\u8111\uff0c\u5feb\u8d77\u5e8a","OK\u5566","ok boss","\u5f00"};
+const char* const fart[]={"\u8c01\u653e\u5c41\u4e86\uff0c\u597d\u81ed","\u8bf7\u4e0d\u8981\u653e\u5c41\u6c61\u67d3\u7a7a\u6c14","\u7231\u62a4\u7a7a\u6c14\u4eba\u4eba\u6709\u8d23","\u6211\u5feb\u8981\u88ab\u718f\u6655\u4e86","\u5168\u4f53\u5c4f\u4f4f\u547c\u5438"};
+const char* const fish[]={"\u5feb\u5582\u5feb\u5582\uff0c\u4e0d\u7136\u5c0f\u9c7c\u4f1a\u997f\u7684","\u5c0f\u9c7c\u5c0f\u9c7c\u5feb\u5feb\u5403"};
+const char* const morning[]={"\u65e9\u4e0a\u597d","\u5c0f\u9ed1\u5411\u60a8\u62a5\u9053","\u65e9\u5b89"};
+const char* const intro="\u4f60\u597d\u5440\uff0c\u6211\u53eb\u9ed1\u6843\uff0c\u4e5f\u53ef\u4ee5\u53eb\u6211\u5c0f\u9ed1\uff0c\u6211\u662f\u8fd9\u4e2a\u5bb6\u7684\u5168\u5c4b\u667a\u80fd\u7ba1\u5bb6\uff0c\u6709\u95ee\u9898\u968f\u65f6\u53eb\u6211\u54df\u3002";
+const char* const family="\u5bb6\u91cc\u4ed3\u9f20\u540d\u5b57\u53eb\u5c0f\u7c73\uff0c\u522b\u540d\u5c0f\u731b\uff0c\u662f\u91cd\u8981\u5bb6\u5ead\u6210\u5458\u3002";
 }
 static bool audioInit(i2s_port_t port,bool rx){
   i2s_config_t c={};
@@ -144,6 +80,10 @@ static void audioTick(uint32_t now){
     size_t n=0; i2s_write(I2S_NUM_1,out,count*8,&n,0);toneSamples+=n/8;
     if(toneSamples>=4800)toneActive=false;
   }
+  if(speakerOK && !toneActive){
+    static const int32_t silence[256]={}; size_t written=0;
+    i2s_write(I2S_NUM_1,silence,sizeof(silence),&written,0);
+  }
   if(micOK){
     int32_t in[256];size_t n=0;
     if(i2s_read(I2S_NUM_0,in,sizeof(in),&n,0)==ESP_OK && n>=8){
@@ -172,7 +112,7 @@ static void tempTick(uint32_t now){
 void setup(){
   // Hold amplifier inputs low before I2S is initialized.
   for(int pin : {SPK_DIN, SPK_BCLK, SPK_LRCLK}) { pinMode(pin, OUTPUT); digitalWrite(pin, LOW); }
-  Serial.begin(115200);Serial.println("HEITAO V2.1.1 AUDIO_FIX");lcd.init();lcd.setRotation(ROTATION);lcd.fillScreen(BLACK);
+  Serial.begin(115200);Serial.println("HEITAO V2.1.2 AUDIO_FIX_ASCII");lcd.init();lcd.setRotation(ROTATION);lcd.fillScreen(BLACK);
   frame.setColorDepth(16);
   if(!frame.createSprite(SIZE,SIZE)){Serial.println("Framebuffer allocation failed");return;}
   setFace(IDLE);render(millis());
@@ -191,3 +131,4 @@ void loop(){
   if(now-lastFrame>=110){lastFrame=now;render(now);}
   delay(1);
 }
+
