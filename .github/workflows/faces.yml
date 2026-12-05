@@ -1,0 +1,136 @@
+name: Heitao Faces V240
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/faces.yml']
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: 78/xiaozhi-esp32
+          ref: v2.0.3
+          submodules: recursive
+      - name: Adapt Heitao hardware
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p=Path('main/boards/bread-compact-wifi-lcd/config.h')
+          s=p.read_text()
+          pins={'AUDIO_I2S_MIC_GPIO_WS':11,'AUDIO_I2S_MIC_GPIO_SCK':12,'AUDIO_I2S_MIC_GPIO_DIN':13,'AUDIO_I2S_SPK_GPIO_DOUT':17,'DISPLAY_MOSI_PIN':6,'DISPLAY_CLK_PIN':7,'DISPLAY_DC_PIN':5,'DISPLAY_RST_PIN':8,'DISPLAY_CS_PIN':4,'DISPLAY_BACKLIGHT_PIN':-1}
+          for k,v in pins.items():
+              s,n=re.subn(r'(#define\s+'+k+r'\s+)GPIO_NUM_\w+',lambda m:m[1]+('GPIO_NUM_NC' if v<0 else f'GPIO_NUM_{v}'),s)
+              assert n==1,k
+          p.write_text(s)
+          p=p.with_name('compact_wifi_board_lcd.cc')
+          s=p.read_text().replace('40 * 1000 * 1000','10 * 1000 * 1000').replace('        InitializeTools();','        // No relay connected.')
+          p.write_text(s)
+          with open('sdkconfig.defaults.esp32s3','a') as f:
+              f.write('\nCONFIG_BOARD_TYPE_BREAD_COMPACT_WIFI_LCD=y\nCONFIG_LCD_GC9A01_240X240=y\nCONFIG_ESPTOOLPY_FLASHMODE_DIO=y\n')
+          p=Path('main/idf_component.yml')
+          s=p.read_text()
+          assert '==1.1.0~1' in s
+          s=s.replace('espressif2022/image_player: ==1.1.0~1','espressif2022/image_player: ==1.1.1')
+          s=s.replace('txp666/otto-emoji-gif-component: ~1.0.2','txp666/otto-emoji-gif-component: 1.0.4')
+          p.write_text(s)
+          PY
+      - name: Install Heitao face engine
+        run: |
+          cat > main/display/heitao_faces.h <<'HEITAO_CPP'
+          #pragma once
+          #include <lvgl.h>
+          #include <esp_heap_caps.h>
+          #include <esp_timer.h>
+          #include <atomic>
+          #include <cmath>
+          #include <cstring>
+          #include <algorithm>
+          #include "application.h"
+          namespace heitao {
+          enum Face { IDLE, BLINK, HAPPY, SMILE, SURPRISE, THINK, CONFUSED, ANGRY, SAD, SHY, EXCITED, LOVE, SPARKLE, MUSIC, PROCESS, WORK, LOAD, DONE, WARNING, TIRED, SLEEP, SPEAK, LISTEN, SILENT };
+          static std::atomic<int> emotion{IDLE};
+          static std::atomic<int64_t> heard_at{0}, emotion_at{0};
+          static lv_obj_t* canvas=nullptr;
+          static lv_timer_t* timer=nullptr;
+          static uint16_t* pix=nullptr;
+          static constexpr uint16_t white=0xffff, black=0, red=0xd986, pink=0xfcf4, yellow=0xff20;
+          static int64_t ms(){return esp_timer_get_time()/1000;}
+          static void note(const char* s){
+           if(!s)return;
+           struct Pair{const char* n; Face f;};
+           static const Pair map[]={ {"neutral",IDLE},{"happy",HAPPY},{"laughing",EXCITED},{"funny",EXCITED},{"loving",LOVE},{"love",LOVE},{"embarrassed",SHY},{"shy",SHY},{"surprised",SURPRISE},{"shocked",SURPRISE},{"angry",ANGRY},{"sad",SAD},{"crying",SAD},{"thinking",THINK},{"confused",CONFUSED},{"winking",BLINK},{"cool",SILENT},{"relaxed",SMILE},{"delicious",HAPPY},{"kissy",LOVE},{"confident",WORK},{"sleepy",TIRED},{"sleep",SLEEP},{"sleeping",SLEEP},{"silly",EXCITED},{"smile",SMILE},{"sparkle",SPARKLE},{"music",MUSIC},{"processing",PROCESS},{"working",WORK},{"loading",LOAD},{"done",DONE},{"warning",WARNING},{"circle_xmark",WARNING},{"speechless",SILENT}};
+           for(auto& p:map)if(!strcmp(s,p.n)){emotion.store(p.f);emotion_at.store(ms());if(p.f==IDLE)heard_at.store(0);return;}
+          }
+          static void message(const char* role,const char* content){if(role&&content&&*content&&!strcmp(role,"user"))heard_at.store(ms());}
+          static void dot(int x,int y,int r,uint16_t c){for(int j=-r;j<=r;j++){int yy=y+j;if(yy<0||yy>=240)continue;int w=int(std::sqrt(float(r*r-j*j)));int l=std::max(0,x-w), h=std::min(239,x+w);if(l<=h)std::fill(pix+yy*240+l,pix+yy*240+h+1,c);}}
+          static void stroke(int x,int y,int a,int b,int r=4,uint16_t c=white){int n=std::max(abs(a-x),abs(b-y));for(int i=0;i<=n;i++)dot(x+(a-x)*i/std::max(1,n),y+(b-y)*i/std::max(1,n),r,c);}
+          static void pill(int x,int y,int w,int h,uint16_t c=white){int r=std::min(w,h)/2;int dx=w/2-r,dy=h/2-r;for(int j=-dy;j<=dy;j++)for(int i=-dx;i<=dx;i++)dot(x+i,y+j,r,c);}
+          // Fast capsule using horizontal spans (replaces repeated circle fills).
+          static void eye(int x,int y,int w,int h,uint16_t c=white){int r=std::max(1,std::min(w,h)/2);for(int j=-h/2;j<=h/2;j++){int d=std::max(0,abs(j)-(h/2-r));int ext=w/2-r+int(std::sqrt(float(std::max(0,r*r-d*d))));int yy=y+j;if(yy>=0&&yy<240)std::fill(pix+yy*240+std::max(0,x-ext),pix+yy*240+std::min(239,x+ext)+1,c);}}
+          static void arc(int x,int y,int w,int h,bool up,uint16_t c=white){for(int i=-w;i<=w;i++){float k=float(i)/w;dot(x+i,y+(up?-1:1)*int(h*(1-k*k)),4,c);}}
+          static void heart(int x,int y){for(int j=-26;j<=26;j++)for(int i=-26;i<=26;i++){float a=i/21.f,b=-j/21.f;float q=a*a+b*b-1;if(q*q*q-a*a*b*b*b<=0)pix[(y+j)*240+x+i]=pink;}}
+          static void star(int x,int y,int r){for(int j=-r;j<=r;j++)for(int i=-r;i<=r;i++)if(std::sqrt(float(abs(i))/r)+std::sqrt(float(abs(j))/r)<=1.05f)pix[(y+j)*240+x+i]=yellow;}
+          static void render(Face f,int64_t t){uint16_t bg=f==ANGRY?red:black;std::fill(pix,pix+240*240,bg);int phase=t%4000;int y=109+int(2*std::sin(t/500.0)), x=0,h=64,w=35; if(f==IDLE&&phase>3750){h=std::max(5,int(64*std::abs(std::cos((phase-3750)*3.14159/250))));}if(f==THINK)x=int(13*std::sin(t/380.0));if(f==SURPRISE){h=76;w=39;}if(f==BLINK||f==SILENT)h=12;
+           switch(f){
+           case HAPPY:case MUSIC:case DONE:arc(77,116,24,17,true);arc(163,116,24,17,true);break;
+           case SLEEP:arc(77,107,24,15,false);arc(163,107,24,15,false);break;
+           case LOVE:heart(77,110);heart(163,110);break;
+           case SPARKLE:star(77,110,29+int(3*std::sin(t/180.0)));star(163,110,29+int(3*std::sin(t/180.0)));break;
+           case EXCITED:stroke(55,92,96,110,5);stroke(96,110,55,128,5);stroke(185,92,144,110,5);stroke(144,110,185,128,5);break;
+           case ANGRY:case SAD:case TIRED:for(int k=0;k<2;k++){int cx=k?163:77;dot(cx,111,25,white);for(int j=80;j<137;j++)for(int i=cx-25;i<=cx+25;i++){int lim=f==TIRED?110:105+(i-cx)*(k?-1:1)*(f==ANGRY?1:-1)/2;if(j<lim)pix[j*240+i]=bg;}}break;
+           case PROCESS:for(int i=0;i<8;i++){float a=i*0.785398f;dot(120+int(44*std::cos(a)),120+int(44*std::sin(a)),i==int(t/100%8)?9:5,white);}break;
+           case LOAD:for(int i=0;i<3;i++)eye(72+48*i,120,23,i==int(t/180%3)?38:23);break;
+           default:eye(77+x,y,w,h);eye(163+x,y,w,h);break;
+           }
+           switch(f){
+           case SMILE:case SHY:arc(120,156,13,8,false);break;
+           case SURPRISE:dot(120,163,10,white);break;
+           case SPEAK:eye(120,159,34,8+int(22*std::abs(std::sin(t/95.0))));break;
+           case CONFUSED:arc(186,49,9,8,true);stroke(195,49,186,60,3);dot(186,70,3,white);break;
+           case MUSIC:stroke(185,45,185,68,3);stroke(185,45,197,51,3);dot(179,69,6,white);break;
+           case WORK:stroke(58,64,94,76);stroke(182,64,146,76);break;
+           case DONE:stroke(174,57,184,67);stroke(184,67,204,45);break;
+           case WARNING:eye(188,49,8,23);dot(188,68,4,white);break;
+           case SLEEP:stroke(174,45,190,45,3);stroke(190,45,174,61,3);stroke(174,61,190,61,3);break;
+           case LISTEN:for(int i=0;i<2;i++){int r=15+i*10;for(int j=-r;j<=r;j++){int xx=180+int(std::sqrt(float(r*r-j*j)));if(abs(j)<r*0.78)dot(xx,109+j,2+(i==int(t/220%2)),white);}}break;
+           default:break;}
+           if(f==SHY){dot(51,145,5,pink);dot(63,145,5,pink);dot(177,145,5,pink);dot(189,145,5,pink);}
+          }
+          static void tick(lv_timer_t*){auto state=Application::GetInstance().GetDeviceState();int64_t t=ms();Face f=IDLE;int e=emotion.load();bool active=true;switch(state){case kDeviceStateIdle:f=(e==WARNING&&t-emotion_at.load()<5000)?WARNING:IDLE;break;case kDeviceStateConnecting:f=LOAD;break;case kDeviceStateListening:f=(heard_at.load()>0&&t-heard_at.load()<15000)?THINK:LISTEN;break;case kDeviceStateSpeaking:f=e==IDLE?SPEAK:Face(e);break;default:active=false;break;}
+           if(!active){lv_obj_add_flag(canvas,LV_OBJ_FLAG_HIDDEN);return;}
+           lv_obj_remove_flag(canvas,LV_OBJ_FLAG_HIDDEN);lv_obj_move_foreground(canvas);render(f,t);lv_obj_invalidate(canvas);
+          }
+          static void start(){if(canvas||LV_HOR_RES!=240||LV_VER_RES!=240)return;pix=static_cast<uint16_t*>(heap_caps_malloc(240*240*2,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));if(!pix)return;std::fill(pix,pix+240*240,black);canvas=lv_canvas_create(lv_screen_active());lv_canvas_set_buffer(canvas,pix,240,240,LV_COLOR_FORMAT_RGB565);lv_obj_center(canvas);lv_obj_add_flag(canvas,LV_OBJ_FLAG_HIDDEN);lv_obj_remove_flag(canvas,LV_OBJ_FLAG_CLICKABLE);timer=lv_timer_create(tick,100,nullptr);}
+          static void stop(){if(timer){lv_timer_delete(timer);timer=nullptr;}if(canvas){lv_obj_delete(canvas);canvas=nullptr;}if(pix){heap_caps_free(pix);pix=nullptr;}}
+          }
+          HEITAO_CPP
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('main/display/lcd_display.cc')
+          s=p.read_text()
+          def once(a,b):
+              global s
+              assert s.count(a)==1, a
+              s=s.replace(a,b,1)
+          once('#include "lcd_display.h"','#include "lcd_display.h"\n#include "heitao_faces.h"')
+          once('    SetupUI();\n}\n// RGB LCD','    SetupUI();\n    { DisplayLockGuard lock(this); heitao::start(); }\n}\n// RGB LCD')
+          once('void LcdDisplay::SetEmotion(const char* emotion) {','void LcdDisplay::SetEmotion(const char* emotion) {\n    heitao::note(emotion);')
+          a='void LcdDisplay::SetChatMessage(const char* role, const char* content) {'
+          assert s.count(a)==2
+          s=s.replace(a,a+'\n    heitao::message(role, content);')
+          once('LcdDisplay::~LcdDisplay() {','LcdDisplay::~LcdDisplay() {\n    { DisplayLockGuard lock(this); heitao::stop(); }')
+          p.write_text(s)
+          PY
+      - name: Build XiaoZhi
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v5.4.2
+          target: esp32s3
+          command: idf.py build && idf.py merge-bin -o heitao-ai.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Heitao-Faces-V240
+          path: '**/heitao-ai.bin'
+          if-no-files-found: error
