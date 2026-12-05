@@ -1,4 +1,4 @@
-name: Heitao AI V230
+name: Heitao AI V231
 on:
   workflow_dispatch:
   push:
@@ -29,6 +29,12 @@ jobs:
           p.write_text(s)
           with open('sdkconfig.defaults.esp32s3','a') as f:
               f.write('\nCONFIG_BOARD_TYPE_BREAD_COMPACT_WIFI_LCD=y\nCONFIG_LCD_GC9A01_240X240=y\nCONFIG_ESPTOOLPY_FLASHMODE_DIO=y\n')
+          p=Path('main/idf_component.yml')
+          s=p.read_text()
+          assert '==1.1.0~1' in s
+          s=s.replace('espressif2022/image_player: ==1.1.0~1','espressif2022/image_player: ==1.1.1')
+          s=s.replace('txp666/otto-emoji-gif-component: ~1.0.2','txp666/otto-emoji-gif-component: 1.0.4')
+          p.write_text(s)
           PY
       - name: Build XiaoZhi
         uses: espressif/esp-idf-ci-action@v1
@@ -38,6 +44,6 @@ jobs:
           command: idf.py build && idf.py merge-bin -o heitao-ai.bin
       - uses: actions/upload-artifact@v4
         with:
-          name: Heitao-AI-V230
+          name: Heitao-AI-V231
           path: '**/heitao-ai.bin'
           if-no-files-found: error
