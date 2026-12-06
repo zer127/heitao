@@ -1,0 +1,326 @@
+name: Heitao V300 PC Voice Tools
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/pc300.yml']
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: 78/xiaozhi-esp32
+          ref: v2.0.3
+          submodules: recursive
+      - name: Adapt Heitao hardware
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p=Path('main/boards/bread-compact-wifi-lcd/config.h')
+          s=p.read_text()
+          pins={'AUDIO_I2S_MIC_GPIO_WS':11,'AUDIO_I2S_MIC_GPIO_SCK':12,'AUDIO_I2S_MIC_GPIO_DIN':13,'AUDIO_I2S_SPK_GPIO_DOUT':17,'DISPLAY_MOSI_PIN':6,'DISPLAY_CLK_PIN':7,'DISPLAY_DC_PIN':5,'DISPLAY_RST_PIN':8,'DISPLAY_CS_PIN':4,'DISPLAY_BACKLIGHT_PIN':-1}
+          for k,v in pins.items():
+              s,n=re.subn(r'(#define\s+'+k+r'\s+)GPIO_NUM_\w+',lambda m:m[1]+('GPIO_NUM_NC' if v<0 else f'GPIO_NUM_{v}'),s)
+              assert n==1,k
+          p.write_text(s)
+          p=p.with_name('compact_wifi_board_lcd.cc')
+          s=p.read_text().replace('40 * 1000 * 1000','10 * 1000 * 1000').replace('        InitializeTools();','        // No relay connected.')
+          p.write_text(s)
+          with open('sdkconfig.defaults.esp32s3','a') as f:
+              f.write('\nCONFIG_BOARD_TYPE_BREAD_COMPACT_WIFI_LCD=y\nCONFIG_LCD_GC9A01_240X240=y\nCONFIG_ESPTOOLPY_FLASHMODE_DIO=y\n')
+          p=Path('main/idf_component.yml')
+          s=p.read_text()
+          assert '==1.1.0~1' in s
+          s=s.replace('espressif2022/image_player: ==1.1.0~1','espressif2022/image_player: ==1.1.1')
+          s=s.replace('txp666/otto-emoji-gif-component: ~1.0.2','txp666/otto-emoji-gif-component: 1.0.4')
+          p.write_text(s)
+          PY
+      - name: Install Heitao face engine
+        run: |
+          cat > main/display/heitao_faces.h <<'HEITAO_CPP'
+          #pragma once
+          #include <lvgl.h>
+          #include <esp_heap_caps.h>
+          #include <esp_timer.h>
+          #include <atomic>
+          #include <cmath>
+          #include <cstring>
+          #include <algorithm>
+          #include "application.h"
+          namespace heitao {
+          enum Face { IDLE, BLINK, HAPPY, SMILE, SURPRISE, THINK, CONFUSED, ANGRY, SAD, SHY, EXCITED, LOVE, SPARKLE, MUSIC, PROCESS, WORK, LOAD, DONE, WARNING, TIRED, SLEEP, SPEAK, LISTEN, SILENT };
+          static std::atomic<int> emotion{IDLE};
+          static std::atomic<int64_t> heard_at{0}, emotion_at{0};
+          static lv_obj_t* canvas=nullptr;
+          static lv_timer_t* timer=nullptr;
+          static uint16_t* pix=nullptr;
+          static constexpr uint16_t white=0xffff, black=0, red=0xf800, pink=0xfcf4, yellow=0xffe0;
+          static int64_t ms(){return esp_timer_get_time()/1000;}
+          static void note(const char* s){
+           if(!s)return;
+           struct Pair{const char* n; Face f;};
+           static const Pair map[]={ {"neutral",IDLE},{"happy",HAPPY},{"laughing",EXCITED},{"funny",EXCITED},{"loving",LOVE},{"love",LOVE},{"embarrassed",SHY},{"shy",SHY},{"surprised",SURPRISE},{"shocked",SURPRISE},{"angry",ANGRY},{"sad",SAD},{"crying",SAD},{"thinking",THINK},{"confused",CONFUSED},{"winking",BLINK},{"cool",SILENT},{"relaxed",SMILE},{"delicious",HAPPY},{"kissy",LOVE},{"confident",WORK},{"sleepy",TIRED},{"sleep",SLEEP},{"sleeping",SLEEP},{"silly",EXCITED},{"smile",SMILE},{"sparkle",SPARKLE},{"music",MUSIC},{"processing",PROCESS},{"working",WORK},{"loading",LOAD},{"done",DONE},{"warning",WARNING},{"circle_xmark",WARNING},{"speechless",SILENT}};
+           for(auto& p:map)if(!strcmp(s,p.n)){emotion.store(p.f);emotion_at.store(ms());if(p.f==IDLE)heard_at.store(0);return;}
+          }
+          static void message(const char* role,const char* content){if(role&&content&&*content&&!strcmp(role,"user"))heard_at.store(ms());}
+          static void dot(int x,int y,int r,uint16_t c){for(int j=-r;j<=r;j++){int yy=y+j;if(yy<0||yy>=240)continue;int w=int(std::sqrt(float(r*r-j*j)));int l=std::max(0,x-w), h=std::min(239,x+w);if(l<=h)std::fill(pix+yy*240+l,pix+yy*240+h+1,c);}}
+          static void stroke(int x,int y,int a,int b,int r=4,uint16_t c=white){int n=std::max(abs(a-x),abs(b-y));for(int i=0;i<=n;i++)dot(x+(a-x)*i/std::max(1,n),y+(b-y)*i/std::max(1,n),r,c);}
+          static void pill(int x,int y,int w,int h,uint16_t c=white){int r=std::min(w,h)/2;int dx=w/2-r,dy=h/2-r;for(int j=-dy;j<=dy;j++)for(int i=-dx;i<=dx;i++)dot(x+i,y+j,r,c);}
+          // Fast capsule using horizontal spans (replaces repeated circle fills).
+          static void eye(int x,int y,int w,int h,uint16_t c=white){int r=std::max(1,std::min(w,h)/2);for(int j=-h/2;j<=h/2;j++){int d=std::max(0,abs(j)-(h/2-r));int ext=w/2-r+int(std::sqrt(float(std::max(0,r*r-d*d))));int yy=y+j;if(yy>=0&&yy<240)std::fill(pix+yy*240+std::max(0,x-ext),pix+yy*240+std::min(239,x+ext)+1,c);}}
+          static void arc(int x,int y,int w,int h,bool up,uint16_t c=white){for(int i=-w;i<=w;i++){float k=float(i)/w;dot(x+i,y+(up?-1:1)*int(h*(1-k*k)),4,c);}}
+          static void heart(int x,int y){for(int j=-26;j<=26;j++)for(int i=-26;i<=26;i++){float a=i/21.f,b=-j/21.f;float q=a*a+b*b-1;if(q*q*q-a*a*b*b*b<=0)pix[(y+j)*240+x+i]=pink;}}
+          static void star(int x,int y,int r){for(int j=-r;j<=r;j++)for(int i=-r;i<=r;i++)if(std::sqrt(float(abs(i))/r)+std::sqrt(float(abs(j))/r)<=1.05f)pix[(y+j)*240+x+i]=yellow;}
+          static void render(Face f,int64_t t){uint16_t bg=f==ANGRY?red:black;std::fill(pix,pix+240*240,bg);int phase=t%4000;int y=109+int(2*std::sin(t/500.0)), x=0,h=64,w=35; if(f==IDLE&&phase>3750){h=std::max(5,int(64*std::abs(std::cos((phase-3750)*3.14159/250))));}if(f==THINK)x=int(13*std::sin(t/380.0));if(f==SURPRISE){h=76;w=39;}if(f==BLINK||f==SILENT)h=12;
+           switch(f){
+           case HAPPY:case MUSIC:case DONE:arc(77,116,24,17,true);arc(163,116,24,17,true);break;
+           case SLEEP:arc(77,107,24,15,false);arc(163,107,24,15,false);break;
+           case LOVE:heart(77,110);heart(163,110);break;
+           case SPARKLE:star(77,110,29+int(3*std::sin(t/180.0)));star(163,110,29+int(3*std::sin(t/180.0)));break;
+           case EXCITED:stroke(55,92,96,110,5);stroke(96,110,55,128,5);stroke(185,92,144,110,5);stroke(144,110,185,128,5);break;
+           case ANGRY:case SAD:case TIRED:for(int k=0;k<2;k++){int cx=k?163:77;dot(cx,111,25,white);for(int j=80;j<137;j++)for(int i=cx-25;i<=cx+25;i++){int lim=f==TIRED?110:105+(i-cx)*(k?-1:1)*(f==ANGRY?1:-1)/2;if(j<lim)pix[j*240+i]=bg;}}break;
+           case PROCESS:for(int i=0;i<8;i++){float a=i*0.785398f;dot(120+int(44*std::cos(a)),120+int(44*std::sin(a)),i==int(t/100%8)?9:5,white);}break;
+           case LOAD:for(int i=0;i<3;i++)eye(72+48*i,120,23,i==int(t/180%3)?38:23);break;
+           default:eye(77+x,y,w,h);eye(163+x,y,w,h);break;
+           }
+           switch(f){
+           case SMILE:case SHY:arc(120,156,13,8,false);break;
+           case SURPRISE:dot(120,163,10,white);break;
+           case SPEAK:eye(120,159,34,8+int(22*std::abs(std::sin(t/95.0))));break;
+           case CONFUSED:arc(186,49,9,8,true);stroke(195,49,186,60,3);dot(186,70,3,white);break;
+           case MUSIC:stroke(185,45,185,68,3);stroke(185,45,197,51,3);dot(179,69,6,white);break;
+           case WORK:stroke(58,64,94,76);stroke(182,64,146,76);break;
+           case DONE:stroke(174,57,184,67);stroke(184,67,204,45);break;
+           case WARNING:eye(188,49,8,23);dot(188,68,4,white);break;
+           case SLEEP:stroke(174,45,190,45,3);stroke(190,45,174,61,3);stroke(174,61,190,61,3);break;
+           case LISTEN:for(int i=0;i<2;i++){int r=15+i*10;for(int j=-r;j<=r;j++){int xx=180+int(std::sqrt(float(r*r-j*j)));if(abs(j)<r*0.78)dot(xx,109+j,2+(i==int(t/220%2)),white);}}break;
+           default:break;}
+           if(f==SHY){dot(51,145,5,pink);dot(63,145,5,pink);dot(177,145,5,pink);dot(189,145,5,pink);}
+          }
+          static void tick(lv_timer_t*){auto state=Application::GetInstance().GetDeviceState();int64_t t=ms();Face f=IDLE;int e=emotion.load();bool active=true;switch(state){case kDeviceStateIdle:f=(e==WARNING&&t-emotion_at.load()<5000)?WARNING:IDLE;break;case kDeviceStateConnecting:f=LOAD;break;case kDeviceStateListening:f=(heard_at.load()>0&&t-heard_at.load()<15000)?THINK:LISTEN;break;case kDeviceStateSpeaking:f=e==IDLE?SPEAK:Face(e);break;default:active=false;break;}
+           if(!active){lv_obj_add_flag(canvas,LV_OBJ_FLAG_HIDDEN);return;}
+           lv_obj_remove_flag(canvas,LV_OBJ_FLAG_HIDDEN);lv_obj_move_foreground(canvas);render(f,t);lv_obj_invalidate(canvas);
+          }
+          static void start(){if(canvas||LV_HOR_RES!=240||LV_VER_RES!=240)return;pix=static_cast<uint16_t*>(heap_caps_malloc(240*240*2,MALLOC_CAP_SPIRAM|MALLOC_CAP_8BIT));if(!pix)return;std::fill(pix,pix+240*240,black);canvas=lv_canvas_create(lv_screen_active());lv_canvas_set_buffer(canvas,pix,240,240,LV_COLOR_FORMAT_RGB565);lv_obj_center(canvas);lv_obj_add_flag(canvas,LV_OBJ_FLAG_HIDDEN);lv_obj_remove_flag(canvas,LV_OBJ_FLAG_CLICKABLE);timer=lv_timer_create(tick,160,nullptr);}
+          static void stop(){if(timer){lv_timer_delete(timer);timer=nullptr;}if(canvas){lv_obj_delete(canvas);canvas=nullptr;}if(pix){heap_caps_free(pix);pix=nullptr;}}
+          }
+          HEITAO_CPP
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('main/display/lcd_display.cc')
+          s=p.read_text()
+          def once(a,b):
+              global s
+              assert s.count(a)==1, a
+              s=s.replace(a,b,1)
+          once('#include "lcd_display.h"','#include "lcd_display.h"\n#include "heitao_faces.h"')
+          # The SPI constructor is first; avoid depending on comment or blank lines.
+          a='    SetupUI();'
+          assert s.count(a)==3, 'Unexpected LCD constructors'
+          s=s.replace(a,a+'\n    { DisplayLockGuard lock(this); heitao::start(); }',1)
+          once('void LcdDisplay::SetEmotion(const char* emotion) {','void LcdDisplay::SetEmotion(const char* emotion) {\n    heitao::note(emotion);')
+          a='void LcdDisplay::SetChatMessage(const char* role, const char* content) {'
+          assert s.count(a)==2
+          s=s.replace(a,a+'\n    heitao::message(role, content);')
+          once('LcdDisplay::~LcdDisplay() {','LcdDisplay::~LcdDisplay() {\n    { DisplayLockGuard lock(this); heitao::stop(); }')
+          p.write_text(s)
+          PY
+      - name: Configure Heitao dual wake words
+        run: |
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          p=Path('sdkconfig.defaults.esp32s3')
+          s=p.read_text()
+          s='\n'.join(line for line in s.splitlines() if not line.startswith('CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS='))
+          s+='\n# CONFIG_SR_WN_WN9_NIHAOXIAOZHI_TTS is not set\nCONFIG_USE_CUSTOM_WAKE_WORD=y\nCONFIG_SR_MN_CN_MULTINET7_QUANT=y\nCONFIG_CUSTOM_WAKE_WORD="hei tao"\nCONFIG_CUSTOM_WAKE_WORD_DISPLAY="黑桃"\nCONFIG_CUSTOM_WAKE_WORD_THRESHOLD=25\nCONFIG_SEND_WAKE_WORD_DATA=y\n'
+          p.write_text(s)
+          p=Path('main/audio/wake_words/custom_wake_word.cc')
+          s=p.read_text()
+          anchor='    // 初始化 multinet (命令词识别)'
+          assert s.count(anchor)==1
+          s=s.replace(anchor, '    language_ = "cn";\n    commands_.clear();\n    commands_.push_back({"hei tao", "黑桃", "wake"});\n    commands_.push_back({"xiao hei", "小黑", "wake"});\n    commands_.push_back({"ni hao xiao zhi", "你好小智", "wake"});\n'+anchor)
+          p.write_text(s)
+          PYCODE
+      - name: Install local climate and clock tools
+        run: |
+          cat > main/boards/bread-compact-wifi-lcd/heitao_life.h <<'CPP'
+          #pragma once
+          #include "mcp_server.h"
+          #include <driver/i2c_master.h>
+          #include <freertos/FreeRTOS.h>
+          #include <freertos/task.h>
+          #include <mutex>
+          #include <ctime>
+          #include <cstdint>
+          #include <lwip/sockets.h>
+          #include <lwip/inet.h>
+          #include <nvs.h>
+          #include <cstring>
+          #include <cstdio>
+          #include <esp_http_client.h>
+          #include <esp_netif.h>
+          #include <mbedtls/md.h>
+          namespace heitao_pc {
+          static bool parse(const std::string& s,uint8_t* mac){
+              if(s.size()!=17)return false;
+              auto hex=[](char c)->int {if(c>='0'&&c<='9')return c-'0';if(c>='a'&&c<='f')return c-'a'+10;if(c>='A'&&c<='F')return c-'A'+10;return -1;};
+              bool nonzero=false;
+              for(int i=0;i<6;i++){int a=hex(s[i*3]),b=hex(s[i*3+1]);if(a<0||b<0||(i<5&&s[i*3+2]!=':'&&s[i*3+2]!='-'))return false;mac[i]=(a<<4)|b;nonzero|=mac[i]!=0;}
+              return nonzero&&!(mac[0]&1);
+          }
+          static const char* key(int slot){return slot==1?"pc1":"pc2";}
+          static ReturnValue configure(const PropertyList& p){
+              int slot=p["computer"].value<int>();uint8_t mac[6];
+              if(slot<1||slot>2||!parse(p["mac_address"].value<std::string>(),mac))return std::string("Invalid computer number or MAC address. Ask user to check Ethernet MAC.");
+              nvs_handle_t h;if(nvs_open("heitao_pc",NVS_READWRITE,&h)!=ESP_OK)return std::string("Configuration storage unavailable.");
+              auto e=nvs_set_blob(h,key(slot),mac,6);if(e==ESP_OK)e=nvs_commit(h);nvs_close(h);
+              return std::string(e==ESP_OK?"Computer MAC saved locally. Wake capability not yet verified.":"Could not save computer MAC.");
+          }
+          static ReturnValue wake(const PropertyList& p){
+              int slot=p["computer"].value<int>();if(slot<1||slot>2)return std::string("Invalid computer number.");
+              uint8_t mac[6];size_t len=6;nvs_handle_t h;if(nvs_open("heitao_pc",NVS_READONLY,&h)!=ESP_OK)return std::string("Computer not configured.");
+              auto e=nvs_get_blob(h,key(slot),mac,&len);nvs_close(h);if(e!=ESP_OK||len!=6)return std::string("Computer not configured.");
+              uint8_t packet[102];memset(packet,0xff,6);for(int i=0;i<16;i++)memcpy(packet+6+i*6,mac,6);
+              int fd=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);if(fd<0)return std::string("Cannot open network socket.");
+              int on=1;if(setsockopt(fd,SOL_SOCKET,SO_BROADCAST,&on,sizeof(on))!=0){close(fd);return std::string("Cannot enable broadcast.");}
+              sockaddr_in dst{};dst.sin_family=AF_INET;dst.sin_port=htons(9);dst.sin_addr.s_addr=htonl(INADDR_BROADCAST);
+              int sent=0;for(int i=0;i<3;i++){if(sendto(fd,packet,sizeof(packet),0,reinterpret_cast<sockaddr*>(&dst),sizeof(dst))==sizeof(packet))sent++;vTaskDelay(pdMS_TO_TICKS(100)+1);}close(fd);
+              auto* j=cJSON_CreateObject();cJSON_AddBoolToObject(j,"packet_sent",sent>0);cJSON_AddNumberToObject(j,"computer",slot);cJSON_AddStringToObject(j,"status","Computer power state not verified. Do not claim it has booted.");return j;
+          }
+          static bool local_ip(const std::string& ip){
+              in_addr a{};if(inet_pton(AF_INET,ip.c_str(),&a)!=1)return false;
+              auto* net=esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");esp_netif_ip_info_t info{};
+              if(!net||esp_netif_get_ip_info(net,&info)!=ESP_OK||!info.ip.addr||!info.netmask.addr)return false;
+              uint32_t h=ntohl(a.s_addr),mask=ntohl(info.netmask.addr);
+              bool priv=(h>>24)==10||(h>>20)==0xac1||(h>>16)==0xc0a8;
+              return priv&&a.s_addr!=info.ip.addr&&((a.s_addr&info.netmask.addr)==(info.ip.addr&info.netmask.addr))&&(h&~mask)!=0&&(h&~mask)!=~mask;
+          }
+          static bool hexstr(const std::string& v,size_t n){if(v.size()!=n)return false;for(char c:v)if(!((c>='0'&&c<='9')||(c>='a'&&c<='f')))return false;return true;}
+          struct HttpResult{std::string body;int status=0;};
+          static esp_err_t http_event(esp_http_client_event_t* ev){
+              if(ev->event_id==HTTP_EVENT_ON_DATA&&ev->data_len>0){auto* out=static_cast<HttpResult*>(ev->user_data);if(out->body.size()+ev->data_len>512)return ESP_FAIL;out->body.append(static_cast<const char*>(ev->data),ev->data_len);}return ESP_OK;
+          }
+          static HttpResult post(const std::string& ip,const char* path,const char* a=nullptr,const char* av=nullptr,const char* b=nullptr,const char* bv=nullptr,const char* c=nullptr,const char* cv=nullptr){
+              HttpResult result;if(!local_ip(ip))return result;
+              std::string url="http://"+ip+":18761/heitao/"+path;esp_http_client_config_t cfg{};cfg.url=url.c_str();cfg.method=HTTP_METHOD_POST;cfg.timeout_ms=3000;cfg.disable_auto_redirect=true;cfg.event_handler=http_event;cfg.user_data=&result;
+              auto h=esp_http_client_init(&cfg);if(!h)return result;
+              if (a) { esp_http_client_set_header(h, a, av); }
+              if (b) { esp_http_client_set_header(h, b, bv); }
+              if (c) { esp_http_client_set_header(h, c, cv); }
+              esp_http_client_set_post_field(h,"",0);
+              if(esp_http_client_perform(h)==ESP_OK)result.status=esp_http_client_get_status_code(h);else result.body.clear();esp_http_client_cleanup(h);return result;
+          }
+          static const char* authkey(int slot){return slot==1?"auth1":"auth2";}
+          static const char* ipkey(int slot){return slot==1?"ip1":"ip2";}
+          static ReturnValue pair_agent(const PropertyList& p){
+              int slot=p["computer"].value<int>();auto ip=p["ip_address"].value<std::string>();auto code=p["pair_code"].value<std::string>();
+              if(slot<1||slot>2||!local_ip(ip)||code.size()!=8||code.find_first_not_of("0123456789")!=std::string::npos)return std::string("Invalid local IP or eight-digit pairing code.");
+              auto r=post(ip,"pair","X-Heitao-Code",code.c_str());if(r.status!=200||!hexstr(r.body,64))return std::string("Pairing failed. Open PC assistant and press P for a fresh code. Check current IP.");
+              nvs_handle_t h;if(nvs_open("heitao_pc",NVS_READWRITE,&h)!=ESP_OK)return std::string("Local storage failed; pair again.");
+              auto e=nvs_set_str(h,authkey(slot),r.body.c_str());if(e==ESP_OK)e=nvs_set_str(h,ipkey(slot),ip.c_str());if(e==ESP_OK)e=nvs_commit(h);nvs_close(h);
+              return std::string(e==ESP_OK?"PC paired successfully. Test status next.":"Local storage failed; pair again.");
+          }
+          static ReturnValue send_action(int slot, const std::string& act){
+              if(slot<1||slot>2)return std::string("Invalid computer number.");
+              char ip[16]={},secret[65]={};size_t il=sizeof(ip),kl=sizeof(secret);nvs_handle_t h;if(nvs_open("heitao_pc",NVS_READONLY,&h)!=ESP_OK)return std::string("PC not paired.");
+              auto e=nvs_get_str(h,ipkey(slot),ip,&il);if(e==ESP_OK)e=nvs_get_str(h,authkey(slot),secret,&kl);nvs_close(h);if(e!=ESP_OK||!hexstr(secret,64)||!local_ip(ip))return std::string("PC not paired or IP changed. Re-pair locally.");
+              auto nonce=post(ip,"challenge");if(nonce.status!=200||!hexstr(nonce.body,32))return std::string("PC assistant unreachable. Check Wi-Fi, current IP, power and sleep state.");
+              std::string input=nonce.body+":"+act;unsigned char digest[32];auto md=mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);if(!md||mbedtls_md_hmac(md,reinterpret_cast<const unsigned char*>(secret),64,reinterpret_cast<const unsigned char*>(input.data()),input.size(),digest)!=0)return std::string("Authentication calculation failed.");memset(secret,0,sizeof(secret));
+              static const char alphabet[]="0123456789abcdef";char sig[65]={};for(int i=0;i<32;++i){sig[i*2]=alphabet[digest[i]>>4];sig[i*2+1]=alphabet[digest[i]&15];}
+              auto r=post(ip,"action","X-Heitao-Nonce",nonce.body.c_str(),"X-Heitao-Action",act.c_str(),"X-Heitao-Signature",sig);
+              if(r.status!=200)return std::string("PC action failed or outcome unknown. Do not claim success or retry destructive commands automatically.");
+              return r.body;
+          }
+          static ReturnValue control_agent(const PropertyList& p){
+              const auto act=p["action"].value<std::string>();
+              const char* allowed[]={"status","screen_on","screen_off","lock","volume_up","volume_down","mute","browser","notepad","calculator","shutdown","restart","cancel","douyin","doubao","music","media_toggle","media_next","media_previous"};
+              for(auto x:allowed){if(act==x){return send_action(p["computer"].value<int>(),act);}}
+              return std::string("Unsupported action.");
+          }
+          static ReturnValue text_agent(const PropertyList& p){
+              const auto kind=p["kind"].value<std::string>();const auto value=p["text"].value<std::string>();
+              if(kind!="type"&&kind!="search"&&kind!="music_search")return std::string("Unsupported text action.");
+              if(value.empty()||value.size()>512)return std::string("Text must contain 1 to 512 UTF-8 bytes; split longer text.");
+              static const char digits[]="0123456789abcdef";std::string action=kind+":";
+              for(unsigned char c:value){if(c<32||c==127)return std::string("Only single-line text is accepted.");action+=digits[c>>4];action+=digits[c&15];}
+              return send_action(p["computer"].value<int>(),action);
+          }
+          static void install(){auto& m=McpServer::GetInstance();
+              m.AddTool("self.computer.pair","Pair PC 1 or 2 on same private LAN only on explicit owner request using the one-time 8-digit code shown on that PC and its local IPv4. Never ask for Windows password. Do not expose or repeat the code unnecessarily.",PropertyList({Property("computer",kPropertyTypeInteger,1,2),Property("ip_address",kPropertyTypeString),Property("pair_code",kPropertyTypeString)}),pair_agent);
+              m.AddTool("self.computer.control","Control paired Windows PC only on explicit user request. Actions: status, screen_on, screen_off, lock, volume_up, volume_down, mute (toggle), browser, notepad, calculator, douyin, doubao, music, media_toggle, media_next, media_previous, shutdown, restart, cancel. Media commands depend on active player. Ask explicit confirmation before shutdown or restart; scheduled 30 seconds, cancel possible. screen_on never unlocks Windows. For both PCs call each separately. Never invent a result.",PropertyList({Property("computer",kPropertyTypeInteger,1,2),Property("action",kPropertyTypeString)}),control_agent);
+              m.AddTool("self.computer.text","On explicit user request, search the web (search), search for music (music_search), or queue literal single-line text for typing (type). Type requires local T confirmation and user-selected input box; never type passwords, commands, or submit messages. Search opens results, not guaranteed playback. Do not claim typing completed when queued.",PropertyList({Property("computer",kPropertyTypeInteger,1,2),Property("kind",kPropertyTypeString),Property("text",kPropertyTypeString)}),text_agent);
+              m.AddTool("self.computer.configure","Save Ethernet MAC for computer 1 or 2 only when owner explicitly requests and confirms exact address. Never guess. No passwords.",PropertyList({Property("computer",kPropertyTypeInteger,1,2),Property("mac_address",kPropertyTypeString)}),configure);
+              m.AddTool("self.computer.wake","Send local Wake-on-LAN packet to configured computer 1 or 2 only on explicit user request. Sending does not confirm boot. For both, invoke once per computer.",PropertyList({Property("computer",kPropertyTypeInteger,1,2)}),wake);
+          }
+          }
+          namespace heitao_life {
+          static i2c_master_bus_handle_t bus = nullptr;
+          static std::mutex lock;
+          static uint8_t crc(const uint8_t* p) {
+              uint8_t c=0xff;
+              for(int i=0;i<2;++i){c^=p[i];for(int j=0;j<8;++j)c=(c&0x80)?uint8_t((c<<1)^0x31):uint8_t(c<<1);}
+              return c;
+          }
+          static ReturnValue climate(const PropertyList&) {
+              std::lock_guard<std::mutex> guard(lock);
+              if(!bus){
+                  i2c_master_bus_config_t cfg{};
+                  cfg.i2c_port=I2C_NUM_0; cfg.sda_io_num=GPIO_NUM_18; cfg.scl_io_num=GPIO_NUM_21;
+                  cfg.clk_source=I2C_CLK_SRC_DEFAULT; cfg.glitch_ignore_cnt=7; cfg.flags.enable_internal_pullup=true;
+                  if(i2c_new_master_bus(&cfg,&bus)!=ESP_OK){bus=nullptr;return std::string("Temperature sensor bus unavailable; do not invent readings.");}
+              }
+              for(uint16_t addr : {uint16_t(0x44),uint16_t(0x45)}){
+                  if(i2c_master_probe(bus,addr,50)!=ESP_OK)continue;
+                  i2c_device_config_t cfg{};cfg.dev_addr_length=I2C_ADDR_BIT_LEN_7;cfg.device_address=addr;cfg.scl_speed_hz=100000;
+                  i2c_master_dev_handle_t dev=nullptr;
+                  if(i2c_master_bus_add_device(bus,&cfg,&dev)!=ESP_OK)continue;
+                  const uint8_t cmd[]={0x24,0x00};uint8_t b[6]={};
+                  auto err=i2c_master_transmit(dev,cmd,2,100);
+                  if(err==ESP_OK){vTaskDelay(pdMS_TO_TICKS(30)+1);err=i2c_master_receive(dev,b,6,100);}
+                  i2c_master_bus_rm_device(dev);
+                  if(err!=ESP_OK||crc(b)!=b[2]||crc(b+3)!=b[5])continue;
+                  auto* j=cJSON_CreateObject();cJSON_AddBoolToObject(j,"ok",true);
+                  cJSON_AddNumberToObject(j,"temperature_c",-45.0+175.0*(b[0]*256+b[1])/65535.0);
+                  cJSON_AddNumberToObject(j,"humidity_percent",100.0*(b[3]*256+b[4])/65535.0);return j;
+              }
+              return std::string("SHT3x sensor not responding or CRC invalid; report measurement unavailable.");
+          }
+          static ReturnValue clock(const PropertyList& p){
+              time_t now=time(nullptr);if(now<1704067200)return std::string("Clock not synchronized; time unavailable.");
+              int offset=p["utc_offset_minutes"].value<int>();
+              time_t shifted=now+offset*60;struct tm t{};gmtime_r(&shifted,&t);
+              char buf[40];strftime(buf,sizeof(buf),"%Y-%m-%d %H:%M:%S",&t);
+              auto* j=cJSON_CreateObject();cJSON_AddStringToObject(j,"local_time",buf);cJSON_AddNumberToObject(j,"utc_offset_minutes",offset);return j;
+          }
+          static void install(){
+              heitao_pc::install();
+              auto& m=McpServer::GetInstance();
+              m.AddTool("self.environment.get_temperature_humidity","Read real indoor temperature in Celsius and relative humidity from the SHT3x sensor. Use for room temperature or humidity questions.",PropertyList(),climate);
+              m.AddTool("self.clock.get_time","Read device clock for an explicitly known UTC offset in minutes. Ask for timezone if unknown. Do not fabricate time when unavailable.",PropertyList({Property("utc_offset_minutes",kPropertyTypeInteger,-720,840)}),clock);
+          }
+          }
+          CPP
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('main/boards/bread-compact-wifi-lcd/compact_wifi_board_lcd.cc')
+          s=p.read_text()
+          a='#include "mcp_server.h"'
+          assert s.count(a)==1
+          s=s.replace(a,a+'\n#include "heitao_life.h"',1)
+          a='        // No relay connected.'
+          assert s.count(a)==1
+          s=s.replace(a,a+'\n        heitao_life::install();',1)
+          p.write_text(s)
+          PY
+      - name: Build XiaoZhi
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v5.4.2
+          target: esp32s3
+          command: idf.py build && idf.py merge-bin -o heitao-ai.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Heitao-V300
+          path: '**/heitao-ai.bin'
+          if-no-files-found: error
